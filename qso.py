@@ -11,6 +11,8 @@ from scipy.cluster.hierarchy import linkage, fcluster
 import pandas as pd
 from matplotlib.lines import Line2D
 from matplotlib import colormaps
+import findiff
+from scipy.signal import savgol_filter, find_peaks
 
 # Matplotlib plot setup, can be removed (LaTeX turned on by default)
 plt.rcParams.update(
@@ -44,16 +46,15 @@ dz = 0.0001
 doublet_tol = 0.001
 ew_ratio_tol = 0.5
 min_lines = 5
-x_down = 4000
+x_down = 3100
 x_up = 7000
 sigma_arr = np.linspace(0.1, 100, 100)
-smoothing_not_optimal = 25
-upper_limit_flux = 0.995
+smoothing_not_optimal = 20
+upper_limit_flux = 0.98
 z_min = 0.0
 z_max = 3.2
-root_range = 50
-n_sigma = 4
-n_sigma_inflection = 1
+n_sigma = 5
+n_sigma_extrema = 3
 
 # Import spectrum and the fitted continuum in the case when the spectrum is not actually normalised
 hdul = fits.open("../J0942_flux.fits")
@@ -102,28 +103,49 @@ def find_roots(x, y, xmin, xmax):
     return np.unique(np.round(candidates, 14))
 
 
-def inflection_points(y, n_sigma_inflection=2):
-    d1 = np.gradient(y)
-    d2 = np.gradient(d1)
+def find_inflection_points(x, y, sigma_threshold=5.0, window_length=11, polyorder=3):
+    x = np.asarray(x)
+    y = np.asarray(y)
 
-    sigma_d2 = np.std(d2)
-    threshold = n_sigma_inflection * sigma_d2
+    if window_length % 2 == 0:
+        window_length += 1
+    window_length = min(window_length, len(y) - (1 - len(y) % 2))
 
-    sign_change = np.sign(d2[:-1]) != np.sign(d2[1:])
+    dx = np.mean(np.diff(x))
+    y_smooth = savgol_filter(y, window_length, polyorder)
+    d2 = savgol_filter(y, window_length, polyorder, deriv=2, delta=dx)
 
-    strong = (np.abs(d2[:-1]) > threshold) & (np.abs(d2[1:]) > threshold)
+    residual = y - y_smooth
+    noise_sigma = np.std(residual)
 
-    return np.where(sign_change & strong)[0] + 1
+    d2_noise = np.std(np.diff(d2, 2)) / np.sqrt(6)
+
+    sign_changes = np.where(np.diff(np.sign(d2)) != 0)[0]
+
+    inflection_idx = []
+    for i in sign_changes:
+        local_swing = abs(d2[i + 1] - d2[i])
+        if local_swing > sigma_threshold * d2_noise:
+            inflection_idx.append(i)
+
+    return inflection_idx
 
 
-def find_extrema_and_inflections(x, y, n_sigma_inflection, upper_limit_flux=1):
+def find_extrema_and_inflections(x, y, n_sigma_extrema, upper_limit_flux=1):
     minima = []
     maxima = []
-    inflections = inflection_points(y, n_sigma_inflection)
+    inflections = find_inflection_points(x, y)
 
-    dy = np.diff(y)
-    minima = np.where((dy[:-1] < 0) & (dy[1:] > 0))[0] + 1
-    maxima = np.where((dy[:-1] > 0) & (dy[1:] < 0))[0] + 1
+    smooth = scipy.signal.savgol_filter(y, 11, 3)
+    residual = y - smooth
+
+    sigma = 1.4826 * np.median(np.abs(residual - np.median(residual)))
+
+    prominence = n_sigma * sigma
+
+    maxima, _ = scipy.signal.find_peaks(y, prominence=prominence)
+
+    minima, _ = scipy.signal.find_peaks(-y, prominence=prominence)
 
     minima = [i for i in minima if flux[i] <= upper_limit_flux]
     maxima = [i for i in maxima if flux[i] <= upper_limit_flux]
@@ -225,8 +247,6 @@ def find_absorption_systems_cluster(
 
     # Check for line-locked C IVs
 
-    # Array: System ID, Index Lyman-alpha, Index Lyman-beta, Index Lyman-gamma, System Redshift, Observed Wavelength Lyman-alpha, Observed Wavelength Lyman-beta, Observed Wavelength Lyman-gamma
-
     # Check if there are possible Lyman series systems at the same redshift as the C IV doublet candidates
     for row in rows:
         for i in range(nobs):
@@ -295,28 +315,16 @@ def determine_equivalent_widths(wave, flux, error, x_down, x_up):
 
         # In the blended cases
         for j in minima:
-            if left_i >= j and j <= i:
-                delta_lambda = np.abs(wave[i] - wave[j])
-                f = (1 - np.sqrt(wave[j])) / (1 - wave[i])
-                left_lambda = delta_lambda / np.sqrt(-2 * np.log(f))
-            if right_i <= j and j >= i:
-                delta_lambda = np.abs(wave[i] - wave[j])
-                f = (1 - np.sqrt(wave[j])) / (1 - wave[i])
-                right_lambda = delta_lambda / np.sqrt(-2 * np.log(f))
+            if left_i < j and j < i:
+                left_lambda = np.abs(wave[i] - wave[j])
+            if right_i > j and j > i:
+                right_lambda = np.abs(wave[i] - wave[j])
 
         for j in inflections:
-            if left_i >= j and j <= i:
-                delta_lambda = np.abs(wave[i] - wave[j])
-                f = (1 - np.sqrt(wave[j])) / (1 - wave[i])
-                left_lambda_inflection = delta_lambda / np.sqrt(-2 * np.log(f))
-                if left_lambda_inflection <= left_lambda:
-                    left_lambda = left_lambda_inflection
-            if right_i <= j and j >= i:
-                delta_lambda = np.abs(wave[i] - wave[j])
-                f = (1 - np.sqrt(wave[j])) / (1 - wave[i])
-                right_lambda_inflection = delta_lambda / np.sqrt(-2 * np.log(f))
-                if right_lambda_inflection <= right_lambda:
-                    right_lambda = right_lambda_inflection
+            if left_i > j and j < i:
+                left_lambda = np.abs(wave[i] - wave[j])
+            if right_i < j and j > i:
+                right_lambda = np.abs(wave[i] - wave[j])
 
         fwhm = left_lambda + right_lambda
         sigma = 2.35 * fwhm
@@ -341,30 +349,18 @@ def determine_equivalent_widths(wave, flux, error, x_down, x_up):
 
         # In the blended cases
         for j in minima:
-            if left_i >= j and j <= i:
-                delta_lambda = np.abs(wave[i] - wave[j])
-                f = (1 - np.sqrt(wave[j])) / (1 - wave[i])
-                left_lambda = delta_lambda / np.sqrt(-2 * np.log(f))
-            elif right_i <= j and j >= i:
-                delta_lambda = np.abs(wave[i] - wave[j])
-                f = (1 - np.sqrt(wave[j])) / (1 - wave[i])
-                right_lambda = delta_lambda / np.sqrt(-2 * np.log(f))
+            if left_i < j and j < i:
+                left_lambda = np.abs(wave[i] - wave[j])
+            if right_i > j and j > i:
+                right_lambda = np.abs(wave[i] - wave[j])
 
         for j in inflections:
-            if left_i >= j and j <= i:
-                delta_lambda = np.abs(wave[i] - wave[j])
-                f = (1 - np.sqrt(wave[j])) / (1 - wave[i])
-                left_lambda_inflection = delta_lambda / np.sqrt(-2 * np.log(f))
-                if left_lambda_inflection <= left_lambda:
-                    left_lambda = left_lambda_inflection
-            elif right_i <= j and j >= i:
-                delta_lambda = np.abs(wave[i] - wave[j])
-                f = (1 - np.sqrt(wave[j])) / (1 - wave[i])
-                right_lambda_inflection = delta_lambda / np.sqrt(-2 * np.log(f))
-                if right_lambda_inflection <= right_lambda:
-                    right_lambda = right_lambda_inflection
+            if left_i > j and j < i:
+                left_lambda = np.abs(wave[i] - wave[j])
+            if right_i < j and j > i:
+                right_lambda = np.abs(wave[i] - wave[j])
 
-        fwhm = left_lambda + right_lambda
+        fwhm = 2 * np.min([left_lambda, right_lambda])
         sigma = 2.35 * fwhm
         sigma_inflection_arr.append(sigma)
         inflections_accepted.append(i)
@@ -379,7 +375,7 @@ def determine_equivalent_widths(wave, flux, error, x_down, x_up):
         np.linspace(
             wave[minima_accepted[i]] - 2.5 / 2.35 * sigma_minima_arr[i],
             wave[minima_accepted[i]] + 2.5 / 2.35 * sigma_minima_arr[i],
-            100,
+            1000,
         )
         for i in range(len(sigma_minima_arr))
     ]
@@ -387,13 +383,13 @@ def determine_equivalent_widths(wave, flux, error, x_down, x_up):
         np.linspace(
             wave[inflections_accepted[i]] - 2.5 / 2.35 * sigma_inflection_arr[i],
             wave[inflections_accepted[i]] + 2.5 / 2.35 * sigma_inflection_arr[i],
-            100,
+            1000,
         )
         for i in range(len(sigma_inflection_arr))
     ]
 
     EW_arr_minima = [
-        scipy.integrate.trapz(
+        scipy.integrate.trapezoid(
             (1 - flux_f(sigma_minima_bounds[i]))
             * delta_lambda_f(sigma_minima_bounds[i]),
             sigma_minima_bounds[i],
@@ -401,7 +397,7 @@ def determine_equivalent_widths(wave, flux, error, x_down, x_up):
         for i in range(len(sigma_minima_arr))
     ]
     EW_arr_inflection = [
-        scipy.integrate.trapz(
+        scipy.integrate.trapezoid(
             (1 - flux_f(sigma_inflection_bounds[i]))
             * delta_lambda_f(sigma_inflection_bounds[i]),
             sigma_inflection_bounds[i],
@@ -411,12 +407,9 @@ def determine_equivalent_widths(wave, flux, error, x_down, x_up):
 
     EW_sigma_minima = np.sqrt(
         [
-            scipy.integrate.trapz(
-                (
-                    error_f(sigma_minima_bounds[i])
-                    * delta_lambda_f(sigma_minima_bounds[i])
-                )
-                ** 2,
+            scipy.integrate.trapezoid(
+                error_f(sigma_minima_bounds[i])
+                * delta_lambda_f(sigma_minima_bounds[i]) ** 2,
                 sigma_minima_bounds[i],
             )
             for i in range(len(sigma_minima_arr))
@@ -424,12 +417,9 @@ def determine_equivalent_widths(wave, flux, error, x_down, x_up):
     )
     EW_sigma_inflection = np.sqrt(
         [
-            scipy.integrate.trapz(
-                (
-                    error_f(sigma_inflection_bounds[i])
-                    * delta_lambda_f(sigma_inflection_bounds[i])
-                )
-                ** 2,
+            scipy.integrate.trapezoid(
+                error_f(sigma_inflection_bounds[i])
+                * delta_lambda_f(sigma_inflection_bounds[i]) ** 2,
                 sigma_inflection_bounds[i],
             )
             for i in range(len(sigma_inflection_arr))
@@ -539,6 +529,7 @@ def plot_lines(x, y, x_low, x_high):
 def plot_lines_rejected(
     x,
     y,
+    yerr,
     lines,
     equivalent_widths,
     equivalent_widths_sigma,
@@ -549,11 +540,12 @@ def plot_lines_rejected(
     y_high,
 ):
     plt.plot(x, y, c="k", lw=1)
+    plt.plot(x, yerr, c="tab:gray", lw=1)
     for i in range(len(lines)):
         if equivalent_widths[i] <= n_sigma * equivalent_widths_sigma[i]:
-            plt.axvline(wave[lines[i]], c="tab:red", lw=0.8, ls=":")
+            plt.axvline(wave[lines[i]], ymax=1, ymin=0.975, c="tab:red", lw=1)
         else:
-            plt.axvline(wave[lines[i]], c="tab:green", lw=0.8, ls=":")
+            plt.axvline(wave[lines[i]], ymax=1, ymin=0.975, c="tab:green", lw=1)
 
     plt.xlim(x_low, x_high)
     plt.ylim(y_low, y_high)
@@ -561,50 +553,68 @@ def plot_lines_rejected(
     plt.savefig("rejected.pdf")
 
 
-flux = (flux / cont)[wave >= x_down][wave[wave >= x_down] <= x_up]
-rms2 = (rms2 / cont)[wave >= x_down][wave[wave >= x_down] <= x_up]
-cont = cont[wave >= x_down][wave[wave >= x_down] <= x_up]
-wave = wave[wave >= x_down][wave[wave >= x_down] <= x_up]
+if __name__ == "__main__":
+    flux = (flux / cont)[wave >= x_down][wave[wave >= x_down] <= x_up]
+    rms2 = (rms2 / cont)[wave >= x_down][wave[wave >= x_down] <= x_up]
+    cont = cont[wave >= x_down][wave[wave >= x_down] <= x_up]
+    wave = wave[wave >= x_down][wave[wave >= x_down] <= x_up]
 
-if optimal:
-    chisq_arr, x_sol = determine_optimal_sigma(flux)
-else:
-    x_sol = smoothing_not_optimal
+    if optimal:
+        chisq_arr, x_sol = determine_optimal_sigma(flux)
+    else:
+        x_sol = smoothing_not_optimal
 
-filtered_best_fit = gaussian_filter(flux, sigma=x_sol)
-flux_f = scipy.interpolate.interp1d(wave, filtered_best_fit, fill_value=1)
+    filtered_best_fit = gaussian_filter(flux, sigma=x_sol)
+    flux_f = scipy.interpolate.interp1d(wave, filtered_best_fit, fill_value=1)
 
-minima, maxima, inflections = find_extrema_and_inflections(
-    wave, filtered_best_fit, upper_limit_flux
-)
-tau_0 = -np.log(filtered_best_fit[minima])
-(
-    EW_arr_minima,
-    EW_arr_inflection,
-    EW_sigma_minima,
-    EW_sigma_inflection,
-    sigma_minima_arr,
-    sigma_inflection_arr,
-    minima_accepted,
-    inflections_accepted,
-) = determine_equivalent_widths(wave, filtered_best_fit, np.sqrt(rms2), x_down, x_up)
-print(sigma_minima_arr)
+    minima, maxima, inflections = find_extrema_and_inflections(
+        wave, filtered_best_fit, n_sigma_extrema, upper_limit_flux=upper_limit_flux
+    )
+    tau_0 = -np.log(filtered_best_fit[minima])
+    (
+        EW_arr_minima,
+        EW_arr_inflection,
+        EW_sigma_minima,
+        EW_sigma_inflection,
+        sigma_minima_arr,
+        sigma_inflection_arr,
+        minima_accepted,
+        inflections_accepted,
+    ) = determine_equivalent_widths(
+        wave, filtered_best_fit, np.sqrt(rms2), x_down, x_up
+    )
+    print(EW_arr_minima)
 
-# systems = find_absorption_systems_cluster(
-#    wave[minima_accepted], standard_lines, EW_arr_minima, EW_sigma_minima, n_sigma=n_sigma,
-#    z_min=z_min, z_max=z_max, dz=dz,
-#    doublet_tol=doublet_tol, ew_ratio_tol=ew_ratio_tol
-# )
+    # systems = find_absorption_systems_cluster(
+    #    wave[minima_accepted], standard_lines, EW_arr_minima, EW_sigma_minima, n_sigma=n_sigma,
+    #    z_min=z_min, z_max=z_max, dz=dz,
+    #    doublet_tol=doublet_tol, ew_ratio_tol=ew_ratio_tol
+    # )
 
-plot_lines_rejected(
-    wave,
-    filtered_best_fit,
-    minima_accepted,
-    EW_arr_minima,
-    EW_sigma_minima,
-    n_sigma,
-    4700,
-    4900,
-    -0.1,
-    1.1,
-)
+    plot_lines_rejected(
+        wave,
+        filtered_best_fit,
+        rms2,
+        np.hstack((minima_accepted, inflections_accepted)),
+        np.hstack([EW_arr_minima, EW_arr_inflection]),
+        np.hstack([EW_sigma_minima, EW_sigma_inflection]),
+        n_sigma,
+        4700,
+        4900,
+        -0.1,
+        1.1,
+    )
+    """
+    plot_lines_rejected(
+        wave,
+        filtered_best_fit,
+        rms2,
+        minima_accepted,
+        EW_arr_minima,
+        EW_sigma_minima,
+        n_sigma,
+        4900,
+        5200,
+        -0.1,
+        1.1,
+    """
